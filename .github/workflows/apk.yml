@@ -1,0 +1,133 @@
+name: APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.9"
+      - name: Create Android project
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/vitrina/app
+          cp index.html app/src/main/assets/
+          cat > settings.gradle <<'END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          END
+          cat > app/build.gradle <<'END'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.vitrina.app'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.vitrina.app'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode ${{ github.run_number }}
+                  versionName '1.${{ github.run_number }}'
+              }
+          }
+          END
+          cat > app/src/main/AndroidManifest.xml <<'END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="Витрина"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          END
+          cat > app/src/main/java/com/vitrina/app/MainActivity.java <<'END'
+          package com.vitrina.app;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.*;
+          import java.io.*;
+
+          public class MainActivity extends Activity {
+              private ValueCallback<Uri[]> files;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  WebView web = new WebView(this);
+                  setContentView(web);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.addJavascriptInterface(this, "Android");
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (files != null) files.onReceiveValue(null);
+                          files = cb;
+                          Intent i = p.createIntent();
+                          i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, p.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                          startActivityForResult(i, 1);
+                          return true;
+                      }
+                  });
+                  try (InputStream in = getAssets().open("index.html")) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                      web.loadDataWithBaseURL("https://vitrina.local/", out.toString("UTF-8"), "text/html", "UTF-8", null);
+                  } catch (IOException e) { throw new RuntimeException(e); }
+              }
+
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (files == null) return;
+                  Uri[] result = null;
+                  if (res == RESULT_OK && data != null) {
+                      ClipData c = data.getClipData();
+                      if (c != null) {
+                          result = new Uri[c.getItemCount()];
+                          for (int i = 0; i < result.length; i++) result[i] = c.getItemAt(i).getUri();
+                      } else if (data.getData() != null) result = new Uri[]{data.getData()};
+                  }
+                  files.onReceiveValue(result);
+                  files = null;
+              }
+
+              @JavascriptInterface public boolean save(String name, String base64) {
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                  v.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                  v.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Vitrina");
+                  Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                  if (uri == null) return false;
+                  try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                      out.write(Base64.decode(base64, Base64.DEFAULT));
+                      return true;
+                  } catch (IOException e) { return false; }
+              }
+          }
+          END
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk vitrina.apk
+          gh release create "v${{ github.run_number }}" vitrina.apk --title "Vitrina ${{ github.run_number }}" --notes "APK"
